@@ -124,6 +124,8 @@ CREATE TABLE booking (
     KEY idx_booking_show (show_id),
     -- used by the hold-expiry sweeper
     KEY idx_booking_status_expiry (status, hold_expires_at),
+    -- target of show_seat's composite FK (a seat's owner is a booking for that show)
+    UNIQUE KEY uq_booking_id_show (booking_id, show_id),
     CONSTRAINT fk_booking_customer FOREIGN KEY (customer_id) REFERENCES customer (customer_id),
     CONSTRAINT fk_booking_show     FOREIGN KEY (show_id)     REFERENCES shows (show_id)
 ) ENGINE=InnoDB;
@@ -141,11 +143,12 @@ CREATE TABLE show_seat (
     booking_id  BIGINT UNSIGNED NULL,
     version     INT UNSIGNED    NOT NULL DEFAULT 0,
     PRIMARY KEY (show_id, seat_id),
-    KEY idx_show_seat_booking (booking_id),
+    KEY idx_show_seat_booking (booking_id, show_id),
     KEY idx_show_seat_status (show_id, status),
     CONSTRAINT fk_ss_show    FOREIGN KEY (show_id)    REFERENCES shows (show_id),
     CONSTRAINT fk_ss_seat    FOREIGN KEY (seat_id)    REFERENCES seat (seat_id),
-    CONSTRAINT fk_ss_booking FOREIGN KEY (booking_id) REFERENCES booking (booking_id),
+    -- the owning booking must be for this same show (no extra column needed)
+    CONSTRAINT fk_ss_booking FOREIGN KEY (booking_id, show_id) REFERENCES booking (booking_id, show_id),
     -- an AVAILABLE seat has no owner; a HELD/BOOKED seat always has one
     CONSTRAINT chk_ss_owner CHECK (
         (status = 'AVAILABLE' AND booking_id IS NULL) OR

@@ -32,6 +32,9 @@ $DB -e "SELECT CONCAT('   show_seat: ', status, ' x', COUNT(*), ' owner=', IFNUL
 [ "$winners" -eq 1 ] || { echo "FAIL: expected exactly 1 winner"; exit 1; }
 BID=$($DB -e "SELECT booking_id FROM booking WHERE show_id=2 AND status='PENDING_PAYMENT'")
 AMT=$($DB -e "SELECT total_amount FROM booking WHERE booking_id=$BID")
+HELD=$($DB -e "SELECT COUNT(*) FROM show_seat WHERE show_id=2 AND status='HELD' AND booking_id=$BID
+        AND seat_id IN (SELECT seat_id FROM JSON_TABLE('$SEATS','\$[*]' COLUMNS(seat_id INT PATH '\$')) j)")
+[ "$HELD" -eq 2 ] || { echo "FAIL: the winner does not hold both seats"; exit 1; }
 echo "   PASS: exactly one hold (booking $BID, amount $AMT)"
 
 echo "== Test 2: the same payment webhook delivered 20 times concurrently"
@@ -59,8 +62,35 @@ echo "   late webhook for booking $B3 -> $R"
 $DB -e "CALL sp_release_expired_holds(@n); SELECT CONCAT('   sweeper: booking $B3 is now ', status) FROM booking WHERE booking_id=$B3"
 echo "   PASS"
 
-echo "== Invariant: no seat is owned by two bookings, no HELD/BOOKED seat without owner"
-$DB -e "SELECT COUNT(*) FROM show_seat WHERE status<>'AVAILABLE' AND booking_id IS NULL" | grep -qx 0
+echo "== Test 4: payment guards (second charge, reused payment id, refund kept, empty request)"
+R=$($DB -e "CALL sp_process_payment_webhook('RAZORPAY','evt_T4a','payment.captured','pay_T4a',$BID,$AMT,'SUCCESS','{}',@r); SELECT @r;")
+echo "   second capture on paid booking $BID -> $R"
+[ "$R" = "DUPLICATE_PAYMENT_REFUND" ] || { echo "FAIL: second charge not refunded"; exit 1; }
+C7=$($DB -e "SELECT JSON_ARRAYAGG(seat_id) FROM seat WHERE screen_id=1 AND row_label='C' AND seat_number IN (7,8)")
+B5=$($DB -e "CALL sp_hold_seats(1, 2, '$C7', 600, @b); SELECT @b;")
+R=$($DB -e "CALL sp_process_payment_webhook('RAZORPAY','evt_T4b','payment.captured','pay_T2',$B5,$AMT,'SUCCESS','{}',@r); SELECT @r;")
+echo "   booking $B5 paid with booking $BID's payment id -> $R"
+[ "$R" = "PAYMENT_BOOKING_MISMATCH" ] || { echo "FAIL: one payment confirmed two bookings"; exit 1; }
+[ "$($DB -e "SELECT status FROM booking WHERE booking_id=$B5")" = "PENDING_PAYMENT" ] || { echo "FAIL: booking $B5 changed"; exit 1; }
+R=$($DB -e "CALL sp_process_payment_webhook('RAZORPAY','evt_T4c','payment.failed','pay_T3',$B3,1650,'FAILED','{}',@r); SELECT @r;")
+S=$($DB -e "SELECT status FROM payment WHERE provider_payment_id='pay_T3'")
+echo "   late failed event for refunded pay_T3 -> $R, payment stays $S"
+[ "$S" = "REFUND_PENDING" ] || { echo "FAIL: refund status went backwards"; exit 1; }
+R=$($DB -e "CALL sp_hold_seats(1, 2, '[]', 600, @b); SELECT IFNULL(@b,'REJECTED');")
+[ "$R" = "REJECTED" ] || { echo "FAIL: empty seat list was not rejected"; exit 1; }
+echo "   PASS"
+
+echo "== Invariants: every owned seat agrees with its booking; confirmed bookings own all their seats"
+BAD=$($DB -e "SELECT COUNT(*) FROM show_seat ss JOIN booking b ON b.booking_id = ss.booking_id
+              WHERE ss.show_id <> b.show_id
+                 OR (ss.status = 'HELD'   AND b.status <> 'PENDING_PAYMENT')
+                 OR (ss.status = 'BOOKED' AND b.status <> 'CONFIRMED')")
+[ "$BAD" -eq 0 ] || { echo "FAIL: $BAD seats disagree with their booking"; exit 1; }
+MISSING=$($DB -e "SELECT COUNT(*) FROM booking b JOIN booking_item bi ON bi.booking_id = b.booking_id
+                  LEFT JOIN show_seat ss ON ss.show_id = b.show_id AND ss.seat_id = bi.seat_id
+                                        AND ss.booking_id = b.booking_id AND ss.status = 'BOOKED'
+                  WHERE b.status = 'CONFIRMED' AND ss.seat_id IS NULL")
+[ "$MISSING" -eq 0 ] || { echo "FAIL: $MISSING seats of confirmed bookings are not BOOKED"; exit 1; }
 echo "   PASS"
 rm -rf "$tmp"
 echo "ALL TESTS PASSED"

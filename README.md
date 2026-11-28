@@ -12,7 +12,7 @@ All SQL is plain MySQL 8 and was run on **MySQL 8.0.46** (InnoDB).
 | [`sql/02_seed.sql`](sql/02_seed.sql) | **P1** – sample rows (cities, theatres, screens, 160 seats, movies, 10 shows, inventory, a confirmed booking + payment) |
 | [`sql/03_p2_shows_by_theatre_date.sql`](sql/03_p2_shows_by_theatre_date.sql) | **P2** – shows at a theatre on a date, with timings |
 | [`sql/04_concurrency_procedures.sql`](sql/04_concurrency_procedures.sql) | **P1 (concurrency)** – hold seats, idempotent payment webhook, hold-expiry sweeper |
-| [`tests/concurrency_test.sh`](tests/concurrency_test.sh) | 100 parallel clients racing for the same seats + duplicate webhooks + hold expiry |
+| [`tests/concurrency_test.sh`](tests/concurrency_test.sh) | 100 parallel clients racing for the same seats + duplicate webhooks + hold expiry + payment guards |
 
 ```bash
 mysql -u root -p < sql/01_schema.sql                 # creates database booking_engine
@@ -135,7 +135,7 @@ PK = primary key, FK = foreign key, UQ = unique.
 | movie_id | INT UNSIGNED | FK → movie; index (movie_id, start_time) |
 | screen_id | INT UNSIGNED | FK → screen; **UQ(screen_id, start_time)** – also the P2 index |
 | start_time | DATETIME | |
-| end_time | DATETIME | CHECK end_time > start_time |
+| end_time | DATETIME | CHECK end_time > start_time; scheduled end, stored on purpose (see §3) |
 | format | ENUM(2D, 3D, IMAX, 4DX) | |
 
 | show_id | movie_id | screen_id | start_time | end_time | format |
@@ -174,7 +174,7 @@ PK = primary key, FK = foreign key, UQ = unique.
 ### booking
 | Column | Type | Notes |
 |---|---|---|
-| booking_id | BIGINT UNSIGNED | PK |
+| booking_id | BIGINT UNSIGNED | PK; UQ(booking_id, show_id) is the target of show_seat's composite FK |
 | customer_id | BIGINT UNSIGNED | FK → customer |
 | show_id | BIGINT UNSIGNED | FK → shows |
 | status | ENUM(PENDING_PAYMENT, CONFIRMED, EXPIRED, FAILED, CANCELLED) | index (status, hold_expires_at) for the sweeper |
@@ -192,7 +192,7 @@ PK = primary key, FK = foreign key, UQ = unique.
 | show_id | BIGINT UNSIGNED | **PK(show_id, seat_id)**, FK → shows |
 | seat_id | INT UNSIGNED | FK → seat |
 | status | ENUM(AVAILABLE, HELD, BOOKED) | |
-| booking_id | BIGINT UNSIGNED NULL | FK → booking; current owner. CHECK: NULL iff AVAILABLE |
+| booking_id | BIGINT UNSIGNED NULL | current owner. FK (booking_id, show_id) → booking, so the owner is always a booking for this show. CHECK: NULL iff AVAILABLE |
 | version | INT UNSIGNED | optimistic-lock counter, +1 on every change |
 
 | show_id | seat_id | status | booking_id | version |
@@ -221,7 +221,8 @@ PK = primary key, FK = foreign key, UQ = unique.
 | provider | VARCHAR(30) | **UQ(provider, provider_payment_id)** |
 | provider_payment_id | VARCHAR(100) | gateway's id |
 | amount | DECIMAL(10,2) | |
-| status | ENUM(INITIATED, SUCCESS, FAILED, REFUND_PENDING, REFUNDED) | |
+| status | ENUM(INITIATED, SUCCESS, FAILED, REFUND_PENDING, REFUNDED) | a captured or refunding payment is never downgraded |
+| created_at / updated_at | DATETIME | |
 
 | payment_id | booking_id | provider | provider_payment_id | amount | status |
 |---|---|---|---|---|---|
@@ -250,9 +251,12 @@ PK = primary key, FK = foreign key, UQ = unique.
   `show_seat(show_id, seat_id)` → status/owner depend on the *pair*; `show_price(show_id, seat_type)` → price depends on both; `booking_item(booking_id, seat_id)` → price depends on both.
   `screen_id` is deliberately **not** copied into `show_seat` (it depends on `show_id` alone).
 - **3NF** – no transitive dependencies: `theatre_id` is not stored in `shows` (it follows from `screen_id`), `city` is not stored in `theatre` as text, a seat's price is not stored on `seat` (it depends on the show), hold expiry lives on `booking`, not repeated on each `show_seat`.
-- **BCNF** – the only determinants in each table are candidate keys. Every natural "this determines that" is backed by a key: `(screen_id, row_label, seat_number)` → seat, `(screen_id, start_time)` → show, `(provider, provider_payment_id)` → payment, `(provider, provider_event_id)` → webhook event, `email` → customer.
+- **BCNF** – 11 of the 13 tables are in BCNF: every determinant is a candidate key (`(screen_id, row_label, seat_number)` → seat, `(screen_id, start_time)` → show, `(provider, provider_payment_id)` → payment, `(provider, provider_event_id)` → webhook event, `email` or `phone` → customer).
+- **Two tables stop short of BCNF on purpose.**
+  - `show_seat`: a booking is for one show, so `booking_id → show_id`, and `booking_id` is not a key of `show_seat`. 3NF allows this because `show_id` is part of the key; BCNF does not. The BCNF split, `(booking_id, show_id)` + `(booking_id, seat_id)`, would lose the key `(show_id, seat_id)`, which is the constraint that makes double booking impossible. The composite FK `(booking_id, show_id) → booking` keeps the repeated `show_id` consistent.
+  - `payment_webhook_event`: `payment_id → provider`, again with `provider` part of a key. The event row and its `(provider, provider_event_id)` key must exist before the payment row does, because it is the idempotency gate, so `provider` stays on the event.
 
-Derived values that are intentionally stored: `booking.total_amount` (a sum of `booking_item.price`, written once inside the booking transaction) and `show_seat.status` (the lock state itself). Both are written only by the procedures below.
+Derived values that are intentionally stored: `booking.total_amount` (a sum of `booking_item.price`, written once inside the booking transaction), `show_seat.status` (the lock state itself) and `shows.end_time` (the scheduled end; in the sample data it equals `start_time + movie.duration_min`, but a real schedule adds ads and cleaning time, so it is kept as its own fact). `total_amount` and `status` are written only by the procedures below.
 
 ## 4. Concurrency strategy (no double-booked seats, no lost holds)
 
@@ -265,11 +269,11 @@ There is exactly one row per seat per show (`PRIMARY KEY (show_id, seat_id)`). A
 3. Insert the `booking` (`PENDING_PAYMENT`, `hold_expires_at = NOW() + 10 min`).
 4. `UPDATE show_seat SET status='HELD', booking_id=?, version=version+1 WHERE … AND status='AVAILABLE'`; if `ROW_COUNT()` ≠ seats requested → `ROLLBACK` (all-or-nothing; the booking row disappears too). Otherwise write `booking_item` with prices and `COMMIT`.
 
-**Pessimistic vs optimistic.** The `FOR UPDATE` step is pessimistic locking: perfect for the hot case (a blockbuster's front rows, where conflicts are the norm) because losers wait milliseconds and then get a clean "seat taken" instead of failing and retrying in a loop. The `WHERE status='AVAILABLE'` + `version` column give an optimistic path for low-contention flows: a client can do `UPDATE show_seat … WHERE show_id=? AND seat_id=? AND version=?` without holding locks across a round trip and treat 0 affected rows as "someone got there first". Both rely on the same row, so they can coexist safely.
+**Pessimistic vs optimistic.** The `FOR UPDATE` step is pessimistic locking: perfect for the hot case (a blockbuster's front rows, where conflicts are the norm) because losers wait milliseconds and then get a clean "seat taken" instead of failing and retrying in a loop. The `WHERE status='AVAILABLE'` + `version` column give an optimistic path for low-contention flows: a client can do `UPDATE show_seat … WHERE show_id=? AND seat_id=? AND version=?` without holding locks across a round trip and treat 0 affected rows as "someone got there first". Both rely on the same row, so they can coexist safely. The procedures here use only the pessimistic path; `version` is maintained for that optimistic client flow.
 
 ### 4.3 Timed holds and expiry (no lost holds)
 - A hold **is** a booking in `PENDING_PAYMENT` with `hold_expires_at`; the seats point to it via `show_seat.booking_id`.
-- `sp_release_expired_holds` (run by the MySQL event `ev_release_expired_holds` every 10 s, or by a worker) locks expired bookings (`booking` first, then seats – the same order as the webhook), sets their seats back to `AVAILABLE` and the booking to `EXPIRED`. Batched to 1,000 per run.
+- `sp_release_expired_holds` (run by the MySQL event `ev_release_expired_holds` every 10 s, or by a worker) locks expired bookings (`booking` first, then seats – the same order as the webhook), sets their seats back to `AVAILABLE` and the booking to `EXPIRED`. Batched to 1,000 per run, read in `(hold_expires_at, booking_id)` order to match `idx_booking_status_expiry`, so a run also locks at most 1,000 bookings.
 - `sp_hold_seats` also reclaims expired holds on the seats it wants, so a seat is never stuck behind a dead hold even if the sweeper is behind.
 - If a payment arrives after the seats were reclaimed, the webhook sees the seats are no longer `HELD` by that booking, marks it `FAILED` and the payment `REFUND_PENDING` (never a double booking).
 
@@ -282,8 +286,13 @@ Multi-seat holds use a Lua script that checks all keys and sets them atomically,
 ### 4.4 Idempotent payment webhooks – `sp_process_payment_webhook`
 1. `INSERT IGNORE INTO payment_webhook_event (provider, provider_event_id, …)` – the unique key is the idempotency gate. If the row already exists → return `DUPLICATE_IGNORED` (HTTP 200 to the gateway) and change nothing. Concurrent duplicates block on the unique-key lock until the first commits, then are ignored.
 2. `SELECT … FROM booking WHERE booking_id = ? FOR UPDATE` – serialises with the sweeper and other events for the same booking.
-3. Upsert `payment` on `UQ(provider, provider_payment_id)`; a late `failed` never downgrades a `SUCCESS`.
-4. Success and seats still held → seats `BOOKED`, booking `CONFIRMED`. Success but seats gone → `HOLD_LOST_REFUND`. Failure → release seats immediately.
+3. Get or create the `payment` row on `UQ(provider, provider_payment_id)` **without overwriting an existing one**, then read its real owner and status under a row lock.
+4. Decide from that state:
+   - payment id already belongs to another booking → `PAYMENT_BOOKING_MISMATCH`, nothing changes (one payment can never confirm two bookings);
+   - payment already `REFUND_PENDING` / `REFUNDED` → `ALREADY_REFUNDED` (a refund never moves backwards);
+   - success on a booking that is already `CONFIRMED`: the same payment → `ALREADY_CONFIRMED`; a different, second capture → `DUPLICATE_PAYMENT_REFUND` (payment marked `REFUND_PENDING`);
+   - success and seats still held → seats `BOOKED`, booking `CONFIRMED`, payment `SUCCESS`; success but seats gone → `HOLD_LOST_REFUND`;
+   - a late `failed` for a captured payment → `IGNORED_STALE_FAILURE`; otherwise failure → payment `FAILED`, seats released immediately.
 5. All in one transaction, so a crash mid-way rolls back the event row as well and the gateway's retry is processed normally.
 
 ### 4.5 Indexes
@@ -293,11 +302,12 @@ Multi-seat holds use a Lua script that checks all keys and sets them atomically,
 | `screen UQ(theatre_id, name)` | P2 join from theatre to its screens |
 | `show_seat PK(show_id, seat_id)` | seat locking, seat map for a show |
 | `show_seat (show_id, status)` | "available seats for show" count |
-| `show_seat (booking_id)` | confirm/release all seats of a booking |
+| `show_seat (booking_id, show_id)` | confirm/release all seats of a booking; backs the composite FK to booking |
+| `booking UQ(booking_id, show_id)` | target of show_seat's composite FK |
 | `booking (status, hold_expires_at)` | sweeper finds expired holds without a scan |
 | `payment UQ(provider, provider_payment_id)`, `payment_webhook_event UQ(provider, provider_event_id)` | idempotency |
 
-`EXPLAIN` of the P2 query uses `uq_screen_theatre_name` on `screen` and `uq_show_screen_start` on `shows`, both "Using index" (no table scan).
+`EXPLAIN` of the P2 query depends on data size. On a test load of about 60k shows (100 theatres, 500 screens), MySQL 8.0.46 used `uq_screen_theatre_name` on `screen` and then `uq_show_screen_start` on `shows`, and `EXPLAIN ANALYZE` returned a theatre's 20 shows for one day in under 1 ms. On the 10-row sample data, the optimizer prefers a full scan of `shows` because that is cheaper.
 
 ## 5. P2 – shows at a theatre on a date
 
@@ -343,11 +353,11 @@ Grouped the way the app shows it (one row per movie, query (b) in the file):
 | Kantara Chapter 2 | Kannada | 2D | 11:15 AM, 06:00 PM |
 | Stree 3 | Hindi | 2D | 09:30 PM |
 
-The file also has query (c), the "next 7 dates" strip with a show count per date.
+The file also has query (c), the "next 7 dates" strip: all 7 dates from `@show_date`, with the number of shows on each (0 on empty days).
 
 ## 6. Concurrency test results
 
-`tests/concurrency_test.sh 100` on MySQL 8.0.46:
+`tests/concurrency_test.sh 100` on MySQL 8.0.46 (passed 3 runs in a row):
 
 ```
 == Test 1: 100 concurrent clients try to hold seats [25, 26] on show 2
@@ -359,9 +369,16 @@ The file also has query (c), the "next 7 dates" strip with a show count per date
         19 DUPLICATE_IGNORED
    PASS: processed once, 1 payment row, 2 seats BOOKED
 == Test 3: hold expires -> seats come back, late payment is refunded
+   first hold=102 (1s), second customer after expiry got booking=103
    late webhook for booking 102 -> HOLD_LOST_REFUND
+   sweeper: booking 102 is now FAILED
    PASS
-== Invariant: no seat is owned by two bookings, no HELD/BOOKED seat without owner
+== Test 4: payment guards (second charge, reused payment id, refund kept, empty request)
+   second capture on paid booking 2 -> DUPLICATE_PAYMENT_REFUND
+   booking 104 paid with booking 2's payment id -> PAYMENT_BOOKING_MISMATCH
+   late failed event for refunded pay_T3 -> ALREADY_REFUNDED, payment stays REFUND_PENDING
+   PASS
+== Invariants: every owned seat agrees with its booking; confirmed bookings own all their seats
    PASS
 ALL TESTS PASSED
 ```

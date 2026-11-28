@@ -74,8 +74,8 @@ INSERT INTO customer (customer_id, name, email, phone) VALUES
     (3, 'Kabir Rao',     'kabir@example.com',  '9800000003');
 
 -- One confirmed booking: customer 1 bought A1, A2 for show 1 (IMAX, 300 each).
-INSERT INTO booking (booking_id, customer_id, show_id, status, hold_expires_at, total_amount)
-VALUES (1, 1, 1, 'CONFIRMED', '2026-11-28 18:10:00', 600.00);
+INSERT INTO booking (booking_id, customer_id, show_id, status, hold_expires_at, total_amount, created_at)
+VALUES (1, 1, 1, 'CONFIRMED', '2026-11-28 18:10:00', 600.00, '2026-11-28 18:00:00');
 
 INSERT INTO booking_item (booking_id, seat_id, price)
 SELECT 1, seat_id, 300.00 FROM seat WHERE screen_id = 1 AND row_label = 'A' AND seat_number IN (1, 2);
@@ -85,10 +85,10 @@ JOIN booking_item bi ON bi.seat_id = ss.seat_id AND bi.booking_id = 1
 SET ss.status = 'BOOKED', ss.booking_id = 1, ss.version = ss.version + 2
 WHERE ss.show_id = 1;
 
-INSERT INTO payment (payment_id, booking_id, provider, provider_payment_id, amount, status)
-VALUES (1, 1, 'RAZORPAY', 'pay_SEED0001', 600.00, 'SUCCESS');
+INSERT INTO payment (payment_id, booking_id, provider, provider_payment_id, amount, status, created_at)
+VALUES (1, 1, 'RAZORPAY', 'pay_SEED0001', 600.00, 'SUCCESS', '2026-11-28 18:02:11');
 
-INSERT INTO payment_webhook_event (provider, provider_event_id, payment_id, event_type, payload, processed_at, result)
+INSERT INTO payment_webhook_event (provider, provider_event_id, payment_id, event_type, payload, received_at, processed_at, result)
 VALUES ('RAZORPAY', 'evt_SEED0001', 1, 'payment.captured',
         JSON_OBJECT('payment_id', 'pay_SEED0001', 'booking_id', 1, 'amount', 600.00),
-        '2026-11-28 18:02:11', 'CONFIRMED');
+        '2026-11-28 18:02:10', '2026-11-28 18:02:11', 'CONFIRMED');

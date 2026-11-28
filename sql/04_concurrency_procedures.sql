@@ -62,7 +62,8 @@ BEGIN
           ORDER BY ss.seat_id
           FOR UPDATE) locked_rows;
 
-    IF v_locked <> v_requested THEN          -- unknown seat / wrong screen
+    IF v_requested = 0 OR IFNULL(p_hold_seconds, 0) <= 0
+       OR v_locked <> v_requested THEN       -- empty request / bad hold / unknown seat / wrong screen
         ROLLBACK;
     ELSE
         -- (b) Lazily reclaim any of these seats whose hold already expired
@@ -121,7 +122,9 @@ END$$
 --    nothing.
 --    p_outcome: 'SUCCESS' | 'FAILED'
 --    p_result : CONFIRMED | ALREADY_CONFIRMED | PAYMENT_FAILED |
---               HOLD_LOST_REFUND | DUPLICATE_IGNORED | UNKNOWN_BOOKING
+--               HOLD_LOST_REFUND | DUPLICATE_IGNORED | UNKNOWN_BOOKING |
+--               DUPLICATE_PAYMENT_REFUND | PAYMENT_BOOKING_MISMATCH |
+--               ALREADY_REFUNDED | IGNORED_STALE_FAILURE
 -- ---------------------------------------------------------------------
 CREATE PROCEDURE sp_process_payment_webhook(
     IN  p_provider            VARCHAR(30),
@@ -140,6 +143,8 @@ BEGIN
     DECLARE v_still_held  INT;
     DECLARE v_payment_id  BIGINT UNSIGNED;
     DECLARE v_event_row   BIGINT UNSIGNED;
+    DECLARE v_pay_booking BIGINT UNSIGNED;
+    DECLARE v_pay_status  VARCHAR(20);
 
     DECLARE EXIT HANDLER FOR SQLEXCEPTION
     BEGIN
@@ -167,18 +172,31 @@ BEGIN
         IF v_status IS NULL THEN
             SET p_result = 'UNKNOWN_BOOKING';
         ELSE
-            -- (c) Upsert the payment row; (provider, provider_payment_id) is unique.
+            -- (c) Get or create the payment row WITHOUT changing an existing one,
+            --     then read its owner and current status under the row lock.
             INSERT INTO payment (booking_id, provider, provider_payment_id, amount, status)
-            VALUES (p_booking_id, p_provider, p_provider_payment_id, p_amount,
-                    IF(p_outcome = 'SUCCESS', 'SUCCESS', 'FAILED'))
-            ON DUPLICATE KEY UPDATE
-                payment_id = LAST_INSERT_ID(payment_id),
-                -- never downgrade a captured payment because of a late 'failed' event
-                status = IF(status = 'SUCCESS', status, VALUES(status));
+            VALUES (p_booking_id, p_provider, p_provider_payment_id, p_amount, 'INITIATED')
+            ON DUPLICATE KEY UPDATE payment_id = LAST_INSERT_ID(payment_id);
             SET v_payment_id = LAST_INSERT_ID();
+            SELECT booking_id, status INTO v_pay_booking, v_pay_status
+            FROM payment WHERE payment_id = v_payment_id FOR UPDATE;
 
-            IF v_status = 'CONFIRMED' THEN
-                SET p_result = 'ALREADY_CONFIRMED';
+            IF v_pay_booking <> p_booking_id THEN
+                -- one gateway payment can never pay for a second booking
+                SET p_result = 'PAYMENT_BOOKING_MISMATCH';
+
+            ELSEIF v_pay_status IN ('REFUND_PENDING', 'REFUNDED') THEN
+                -- a refund in progress or done is never overwritten or re-queued
+                SET p_result = 'ALREADY_REFUNDED';
+
+            ELSEIF p_outcome = 'SUCCESS' AND v_status = 'CONFIRMED' THEN
+                IF v_pay_status = 'SUCCESS' THEN
+                    SET p_result = 'ALREADY_CONFIRMED';         -- same payment seen again
+                ELSE
+                    -- a second, different capture for a paid booking: refund it
+                    UPDATE payment SET status = 'REFUND_PENDING' WHERE payment_id = v_payment_id;
+                    SET p_result = 'DUPLICATE_PAYMENT_REFUND';
+                END IF;
 
             ELSEIF p_outcome = 'SUCCESS' THEN
                 SELECT COUNT(*) INTO v_items FROM booking_item WHERE booking_id = p_booking_id;
@@ -193,6 +211,7 @@ BEGIN
                     UPDATE show_seat SET status = 'BOOKED', version = version + 1
                     WHERE booking_id = p_booking_id AND status = 'HELD';
                     UPDATE booking SET status = 'CONFIRMED' WHERE booking_id = p_booking_id;
+                    UPDATE payment SET status = 'SUCCESS' WHERE payment_id = v_payment_id;
                     SET p_result = 'CONFIRMED';
                 ELSE
                     -- Hold expired and the seats were released / resold:
@@ -204,10 +223,15 @@ BEGIN
                     SET p_result = 'HOLD_LOST_REFUND';
                 END IF;
 
+            ELSEIF v_pay_status = 'SUCCESS' THEN
+                -- a late 'failed' never downgrades a captured payment
+                SET p_result = 'IGNORED_STALE_FAILURE';
+
             ELSE  -- payment failed: release the hold right away
-                UPDATE show_seat SET status = 'AVAILABLE', booking_id = NULL, version = version + 1
-                WHERE booking_id = p_booking_id AND status = 'HELD';
+                UPDATE payment SET status = 'FAILED' WHERE payment_id = v_payment_id;
                 IF v_status = 'PENDING_PAYMENT' THEN
+                    UPDATE show_seat SET status = 'AVAILABLE', booking_id = NULL, version = version + 1
+                    WHERE booking_id = p_booking_id AND status = 'HELD';
                     UPDATE booking SET status = 'FAILED' WHERE booking_id = p_booking_id;
                 END IF;
                 SET p_result = 'PAYMENT_FAILED';
@@ -248,8 +272,8 @@ BEGIN
     INSERT INTO tmp_expired (booking_id)
     SELECT booking_id FROM booking
     WHERE status = 'PENDING_PAYMENT' AND hold_expires_at <= v_now
-    ORDER BY booking_id
-    LIMIT 1000                                -- bounded batch
+    ORDER BY hold_expires_at, booking_id      -- index order: no filesort, so
+    LIMIT 1000                                -- the batch also bounds the locks
     FOR UPDATE;
 
     UPDATE show_seat ss
