@@ -62,7 +62,7 @@ echo "   late webhook for booking $B3 -> $R"
 $DB -e "CALL sp_release_expired_holds(@n); SELECT CONCAT('   sweeper: booking $B3 is now ', status) FROM booking WHERE booking_id=$B3"
 echo "   PASS"
 
-echo "== Test 4: payment guards (second charge, reused payment id, refund kept, empty request)"
+echo "== Test 4: payment guards (second charge, reused payment id, refund kept, wrong amount, empty request)"
 R=$($DB -e "CALL sp_process_payment_webhook('RAZORPAY','evt_T4a','payment.captured','pay_T4a',$BID,$AMT,'SUCCESS','{}',@r); SELECT @r;")
 echo "   second capture on paid booking $BID -> $R"
 [ "$R" = "DUPLICATE_PAYMENT_REFUND" ] || { echo "FAIL: second charge not refunded"; exit 1; }
@@ -76,6 +76,14 @@ R=$($DB -e "CALL sp_process_payment_webhook('RAZORPAY','evt_T4c','payment.failed
 S=$($DB -e "SELECT status FROM payment WHERE provider_payment_id='pay_T3'")
 echo "   late failed event for refunded pay_T3 -> $R, payment stays $S"
 [ "$S" = "REFUND_PENDING" ] || { echo "FAIL: refund status went backwards"; exit 1; }
+R=$($DB -e "CALL sp_process_payment_webhook('RAZORPAY','evt_T4d','payment.captured','pay_T4d',$B5,1.00,'SUCCESS','{}',@r); SELECT @r;")
+S=$($DB -e "SELECT CONCAT(b.status,'/',p.status) FROM booking b JOIN payment p ON p.booking_id=b.booking_id WHERE p.provider_payment_id='pay_T4d'")
+echo "   booking $B5 paid 1.00 instead of its total -> $R, booking/payment = $S"
+[ "$R" = "AMOUNT_MISMATCH_REFUND" ] && [ "$S" = "PENDING_PAYMENT/REFUND_PENDING" ] || { echo "FAIL: wrong amount was accepted"; exit 1; }
+B5AMT=$($DB -e "SELECT total_amount FROM booking WHERE booking_id=$B5")
+R=$($DB -e "CALL sp_process_payment_webhook('RAZORPAY','evt_T4e','payment.captured','pay_T4e',$B5,$B5AMT,'SUCCESS','{}',@r); SELECT @r;")
+echo "   then paid the right amount $B5AMT -> $R"
+[ "$R" = "CONFIRMED" ] || { echo "FAIL: correct amount after a mismatch was not confirmed"; exit 1; }
 R=$($DB -e "CALL sp_hold_seats(1, 2, '[]', 600, @b); SELECT IFNULL(@b,'REJECTED');")
 [ "$R" = "REJECTED" ] || { echo "FAIL: empty seat list was not rejected"; exit 1; }
 echo "   PASS"

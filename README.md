@@ -291,6 +291,7 @@ Multi-seat holds use a Lua script that checks all keys and sets them atomically,
    - payment id already belongs to another booking → `PAYMENT_BOOKING_MISMATCH`, nothing changes (one payment can never confirm two bookings);
    - payment already `REFUND_PENDING` / `REFUNDED` → `ALREADY_REFUNDED` (a refund never moves backwards);
    - success on a booking that is already `CONFIRMED`: the same payment → `ALREADY_CONFIRMED`; a different, second capture → `DUPLICATE_PAYMENT_REFUND` (payment marked `REFUND_PENDING`);
+   - success on a pending booking whose captured amount ≠ `booking.total_amount` → `AMOUNT_MISMATCH_REFUND`: the payment is marked `REFUND_PENDING` and the booking is never confirmed on it; the hold stays, so the customer can still pay the right amount before it expires;
    - success and seats still held → seats `BOOKED`, booking `CONFIRMED`, payment `SUCCESS`; success but seats gone → `HOLD_LOST_REFUND`;
    - a late `failed` for a captured payment → `IGNORED_STALE_FAILURE`; otherwise failure → payment `FAILED`, seats released immediately.
 5. All in one transaction, so a crash mid-way rolls back the event row as well and the gateway's retry is processed normally.
@@ -373,10 +374,12 @@ The file also has query (c), the "next 7 dates" strip: all 7 dates from `@show_d
    late webhook for booking 102 -> HOLD_LOST_REFUND
    sweeper: booking 102 is now FAILED
    PASS
-== Test 4: payment guards (second charge, reused payment id, refund kept, empty request)
+== Test 4: payment guards (second charge, reused payment id, refund kept, wrong amount, empty request)
    second capture on paid booking 2 -> DUPLICATE_PAYMENT_REFUND
    booking 104 paid with booking 2's payment id -> PAYMENT_BOOKING_MISMATCH
    late failed event for refunded pay_T3 -> ALREADY_REFUNDED, payment stays REFUND_PENDING
+   booking 104 paid 1.00 instead of its total -> AMOUNT_MISMATCH_REFUND, booking/payment = PENDING_PAYMENT/REFUND_PENDING
+   then paid the right amount 960.00 -> CONFIRMED
    PASS
 == Invariants: every owned seat agrees with its booking; confirmed bookings own all their seats
    PASS

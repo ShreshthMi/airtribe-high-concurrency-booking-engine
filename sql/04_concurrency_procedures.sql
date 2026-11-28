@@ -124,7 +124,8 @@ END$$
 --    p_result : CONFIRMED | ALREADY_CONFIRMED | PAYMENT_FAILED |
 --               HOLD_LOST_REFUND | DUPLICATE_IGNORED | UNKNOWN_BOOKING |
 --               DUPLICATE_PAYMENT_REFUND | PAYMENT_BOOKING_MISMATCH |
---               ALREADY_REFUNDED | IGNORED_STALE_FAILURE
+--               ALREADY_REFUNDED | IGNORED_STALE_FAILURE |
+--               AMOUNT_MISMATCH_REFUND
 -- ---------------------------------------------------------------------
 CREATE PROCEDURE sp_process_payment_webhook(
     IN  p_provider            VARCHAR(30),
@@ -145,6 +146,7 @@ BEGIN
     DECLARE v_event_row   BIGINT UNSIGNED;
     DECLARE v_pay_booking BIGINT UNSIGNED;
     DECLARE v_pay_status  VARCHAR(20);
+    DECLARE v_total       DECIMAL(10,2);
 
     DECLARE EXIT HANDLER FOR SQLEXCEPTION
     BEGIN
@@ -167,7 +169,8 @@ BEGIN
 
         -- (b) Serialise everything that touches this booking (other
         --     webhooks, the expiry sweeper).
-        SELECT status INTO v_status FROM booking WHERE booking_id = p_booking_id FOR UPDATE;
+        SELECT status, total_amount INTO v_status, v_total
+        FROM booking WHERE booking_id = p_booking_id FOR UPDATE;
 
         IF v_status IS NULL THEN
             SET p_result = 'UNKNOWN_BOOKING';
@@ -197,6 +200,14 @@ BEGIN
                     UPDATE payment SET status = 'REFUND_PENDING' WHERE payment_id = v_payment_id;
                     SET p_result = 'DUPLICATE_PAYMENT_REFUND';
                 END IF;
+
+            ELSEIF p_outcome = 'SUCCESS' AND v_status = 'PENDING_PAYMENT'
+                   AND (p_amount IS NULL OR p_amount <> v_total) THEN
+                -- captured amount differs from what the booking costs: never
+                -- confirm on it; refund this payment and keep the hold so the
+                -- customer can still pay the right amount before it expires
+                UPDATE payment SET status = 'REFUND_PENDING' WHERE payment_id = v_payment_id;
+                SET p_result = 'AMOUNT_MISMATCH_REFUND';
 
             ELSEIF p_outcome = 'SUCCESS' THEN
                 SELECT COUNT(*) INTO v_items FROM booking_item WHERE booking_id = p_booking_id;
